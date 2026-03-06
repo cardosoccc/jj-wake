@@ -6,8 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.MotionEvent
 import android.widget.SeekBar
 import android.widget.TextView
@@ -44,6 +46,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvDuration: TextView
 
     private var isServiceRunning = false
+    private var isRecordingMessage = false
     private var isRecordingSample = false
     private var detector: WakeWordDetector? = null
 
@@ -101,7 +104,9 @@ class MainActivity : AppCompatActivity() {
 
         // Service toggle
         btnToggle.setOnClickListener {
-            if (isServiceRunning) {
+            if (isRecordingMessage) {
+                cancelRecording()
+            } else if (isServiceRunning) {
                 stopWakeService()
             } else {
                 startWakeService()
@@ -232,24 +237,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateToggleButton() {
-        btnToggle.isEnabled = settings.isConfigured
-        btnToggle.text = if (isServiceRunning) "Stop Listening" else "Start Listening"
+        if (isRecordingMessage) {
+            btnToggle.isEnabled = true
+            btnToggle.text = "Cancel Recording"
+        } else {
+            btnToggle.isEnabled = settings.isConfigured
+            btnToggle.text = if (isServiceRunning) "Stop Listening" else "Start Listening"
+        }
     }
 
     private fun updateStatusUI(state: String, message: String?) {
         when (state) {
             WakeWordService.STATE_LISTENING -> {
                 isServiceRunning = true
+                isRecordingMessage = false
                 tvStatus.text = message ?: "Listening for wake word..."
             }
             WakeWordService.STATE_RECORDING -> {
+                isServiceRunning = true
+                isRecordingMessage = true
                 tvStatus.text = "Recording message..."
             }
             WakeWordService.STATE_SENDING -> {
+                isRecordingMessage = false
                 tvStatus.text = "Sending to Telegram..."
             }
             WakeWordService.STATE_STOPPED -> {
                 isServiceRunning = false
+                isRecordingMessage = false
                 tvStatus.text = "Stopped"
             }
             WakeWordService.STATE_ERROR -> {
@@ -277,6 +292,13 @@ class MainActivity : AppCompatActivity() {
         updateToggleButton()
     }
 
+    private fun cancelRecording() {
+        val intent = Intent(this, WakeWordService::class.java).apply {
+            action = WakeWordService.ACTION_CANCEL_RECORDING
+        }
+        startService(intent)
+    }
+
     // --- Permissions ---
 
     private fun requestPermissions() {
@@ -293,6 +315,15 @@ class MainActivity : AppCompatActivity() {
             ActivityCompat.requestPermissions(this, needed.toTypedArray(), 100)
         } else {
             updateToggleButton()
+        }
+
+        // Request "Display over other apps" permission
+        if (!Settings.canDrawOverlays(this)) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
         }
     }
 

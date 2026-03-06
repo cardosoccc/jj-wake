@@ -38,7 +38,7 @@ class SettingsManager(context: Context) {
         private const val KEY_RECORDING_DURATION = "recording_duration"
         private const val KEY_SAMPLE_COUNT = "sample_count"
 
-        const val DEFAULT_THRESHOLD = 0.6f
+        const val DEFAULT_THRESHOLD = 0.40f
         const val DEFAULT_RECORDING_DURATION = 10
         const val MIN_TRAINING_SAMPLES = 3
         const val MAX_TRAINING_SAMPLES = 5

@@ -8,4 +8,12 @@
         <item name="colorSecondaryVariant">#FF018786</item>
         <item name="colorOnSecondary">#FF000000</item>
     </style>
+
+    <style name="Theme.JJWake.Overlay" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
 </resources>

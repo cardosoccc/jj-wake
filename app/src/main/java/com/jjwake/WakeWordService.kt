@@ -8,7 +8,10 @@ import android.app.Service
 import android.content.Intent
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.net.Uri
+import android.provider.Settings
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
@@ -33,6 +36,8 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
 
         const val ACTION_START = "com.jjwake.START"
         const val ACTION_STOP = "com.jjwake.STOP"
+        const val ACTION_CANCEL_RECORDING = "com.jjwake.CANCEL_RECORDING"
+        const val ACTION_SEND_NOW = "com.jjwake.SEND_NOW"
 
         const val BROADCAST_STATE = "com.jjwake.STATE_CHANGED"
         const val EXTRA_STATE = "state"
@@ -42,6 +47,9 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
         const val STATE_STOPPED = "stopped"
         const val STATE_ERROR = "error"
         const val EXTRA_MESSAGE = "message"
+
+        const val BROADCAST_OVERLAY = "com.jjwake.OVERLAY"
+        const val EXTRA_SHOW_OVERLAY = "show_overlay"
     }
 
     private lateinit var settings: SettingsManager
@@ -50,6 +58,9 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
     private var wakeLock: PowerManager.WakeLock? = null
 
     @Volatile private var isRecordingMessage = false
+    @Volatile private var cancelRecording = false
+    @Volatile private var sendNow = false
+    private var messageRecorder: AudioRecord? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -62,8 +73,19 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                cancelRecording = true
+                try { messageRecorder?.stop() } catch (_: Exception) {}
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_CANCEL_RECORDING -> {
+                cancelRecording = true
+                try { messageRecorder?.stop() } catch (_: Exception) {}
+                return START_STICKY
+            }
+            ACTION_SEND_NOW -> {
+                sendNow = true
+                return START_STICKY
             }
             else -> {
                 startForeground(NOTIFICATION_ID, buildListeningNotification())
@@ -108,35 +130,58 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
 
     private fun recordAndSendMessage() {
         isRecordingMessage = true
+        cancelRecording = false
+        sendNow = false
 
         scope.launch {
             try {
                 // Temporarily stop wake word detection to free the mic
                 detector.stopListening()
 
+                // Play start sound after mic is free, wait for it to finish
+                playBeep()
+
+                // Show recording overlay
+                showRecordingOverlay()
+
                 val wavFile = recordWavMessage(settings.recordingDurationSec)
 
-                broadcastState(STATE_SENDING)
-                updateNotification("Sending message...")
+                dismissRecordingOverlay()
+                playBeep()
 
-                val sender = TelegramSender(settings.telegramBotToken, settings.telegramChatId)
-                val success = sender.sendAudioDocument(wavFile)
-
-                if (success) {
-                    Log.d(TAG, "Message sent successfully")
-                    broadcastState(STATE_LISTENING, "Message sent!")
+                if (cancelRecording) {
+                    Log.d(TAG, "Recording cancelled")
+                    wavFile.delete()
+                    broadcastState(STATE_LISTENING, "Recording cancelled")
                 } else {
-                    Log.e(TAG, "Failed to send message")
-                    broadcastState(STATE_ERROR, "Failed to send message")
-                }
+                    broadcastState(STATE_SENDING)
+                    updateNotification("Sending message...")
 
-                // Clean up temp file
-                wavFile.delete()
+                    val sender = TelegramSender(settings.telegramBotToken, settings.telegramChatId)
+                    val success = sender.sendAudioDocument(wavFile)
+
+                    if (success) {
+                        Log.d(TAG, "Message sent successfully")
+                        broadcastState(STATE_LISTENING, "Message sent!")
+                    } else {
+                        Log.e(TAG, "Failed to send message")
+                        broadcastState(STATE_ERROR, "Failed to send message")
+                    }
+
+                    // Clean up temp file
+                    wavFile.delete()
+                }
             } catch (e: Exception) {
-                Log.e(TAG, "Error in record/send flow", e)
-                broadcastState(STATE_ERROR, e.message ?: "Unknown error")
+                if (cancelRecording) {
+                    Log.d(TAG, "Recording cancelled (exception)")
+                    broadcastState(STATE_LISTENING, "Recording cancelled")
+                } else {
+                    Log.e(TAG, "Error in record/send flow", e)
+                    broadcastState(STATE_ERROR, e.message ?: "Unknown error")
+                }
             } finally {
                 isRecordingMessage = false
+                messageRecorder = null
                 updateNotification("Listening for wake word...")
                 // Restart wake word detection
                 detector.loadTemplates()
@@ -163,6 +208,7 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
             WakeWordDetector.ENCODING,
             bufferSize
         )
+        messageRecorder = recorder
 
         val wavFile = File(cacheDir, "message_${System.currentTimeMillis()}.wav")
         val fos = FileOutputStream(wavFile)
@@ -177,7 +223,12 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
         var totalSamples = 0
         val byteBuffer = ByteBuffer.allocate(readBuf.size * 2).order(ByteOrder.LITTLE_ENDIAN)
 
-        while (totalSamples < numSamples) {
+        val silenceThreshold = 500.0 // RMS below this = silence
+        val silenceTimeoutMs = 3000L
+        var lastSpeechTime = System.currentTimeMillis()
+        var hasSpeech = false // track if any speech was detected at all
+
+        while (totalSamples < numSamples && !cancelRecording && !sendNow) {
             val toRead = minOf(readBuf.size, numSamples - totalSamples)
             val read = recorder.read(readBuf, 0, toRead)
             if (read > 0) {
@@ -185,10 +236,23 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
                 for (i in 0 until read) byteBuffer.putShort(readBuf[i])
                 fos.write(byteBuffer.array(), 0, read * 2)
                 totalSamples += read
+
+                // Check for speech activity
+                var sum = 0.0
+                for (i in 0 until read) sum += readBuf[i].toDouble() * readBuf[i]
+                val rms = kotlin.math.sqrt(sum / read)
+
+                if (rms >= silenceThreshold) {
+                    lastSpeechTime = System.currentTimeMillis()
+                    hasSpeech = true
+                } else if (hasSpeech && System.currentTimeMillis() - lastSpeechTime > silenceTimeoutMs) {
+                    Log.d(TAG, "Silence timeout - auto sending")
+                    sendNow = true
+                }
             }
         }
 
-        recorder.stop()
+        try { recorder.stop() } catch (_: Exception) {}
         recorder.release()
         fos.close()
 
@@ -222,13 +286,84 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
         raf.close()
     }
 
+    // --- Recording overlay ---
+
+    private fun showRecordingOverlay() {
+        val activityIntent = Intent(this, RecordingOverlayActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+
+        // Try direct activity launch first
+        try {
+            startActivity(activityIntent)
+        } catch (e: Exception) {
+            Log.d(TAG, "Direct activity launch failed, using full-screen intent", e)
+        }
+
+        val fullScreenPendingIntent = PendingIntent.getActivity(
+            this, 3, activityIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        // Also fire a high-priority notification with full-screen intent as backup
+        val recordingChannel = NotificationChannel(
+            "jjwake_recording",
+            "JJ Wake Recording",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(recordingChannel)
+
+        val notification = Notification.Builder(this, "jjwake_recording")
+            .setContentTitle("JJ Wake")
+            .setContentText("Recording message...")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setFullScreenIntent(fullScreenPendingIntent, true)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setOngoing(true)
+            .build()
+
+        nm.notify(RECORDING_NOTIFICATION_ID, notification)
+    }
+
+    private fun dismissRecordingOverlay() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.cancel(RECORDING_NOTIFICATION_ID)
+        sendBroadcast(Intent(BROADCAST_OVERLAY).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_SHOW_OVERLAY, false)
+        })
+    }
+
+    // --- Audio feedback ---
+
+    private fun playBeep() {
+        try {
+            val uri = Uri.parse("file:///system/media/audio/notifications/SoundTheme/Galaxy/Signal.ogg")
+            val mp = MediaPlayer.create(this, uri)
+            if (mp == null) {
+                Log.e(TAG, "MediaPlayer.create returned null")
+                return
+            }
+            val duration = mp.duration.coerceAtMost(1000)
+            mp.setOnCompletionListener { it.release() }
+            mp.start()
+            Thread.sleep(duration.toLong())
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to play beep", e)
+        }
+    }
+
     // --- Notifications ---
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
             "JJ Wake Listener",
-            NotificationManager.IMPORTANCE_LOW
+            NotificationManager.IMPORTANCE_MIN
         ).apply {
             description = "Wake word detection service"
             setShowBadge(false)
@@ -250,7 +385,13 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
             PendingIntent.FLAG_IMMUTABLE
         )
 
-        return Notification.Builder(this, CHANNEL_ID)
+        val cancelIntent = PendingIntent.getService(
+            this, 2,
+            Intent(this, WakeWordService::class.java).apply { action = ACTION_CANCEL_RECORDING },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("JJ Wake")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
@@ -261,7 +402,16 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
                 ).build()
             )
             .setOngoing(true)
-            .build()
+
+        if (isRecordingMessage) {
+            builder.addAction(
+                Notification.Action.Builder(
+                    null, "Cancel Recording", cancelIntent
+                ).build()
+            )
+        }
+
+        return builder.build()
     }
 
     private fun updateNotification(text: String) {

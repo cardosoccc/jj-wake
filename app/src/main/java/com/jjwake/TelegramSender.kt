@@ -82,7 +82,7 @@ class TelegramSender(
                     audioFile.name,
                     audioFile.asRequestBody("application/octet-stream".toMediaType())
                 )
-                .addFormDataPart("caption", "Voice message from JJ Wake")
+                .addFormDataPart("caption", "Audio from user")
                 .build()
 
             val request = Request.Builder()
@@ -107,6 +107,29 @@ class TelegramSender(
     /**
      * Sends a simple test text message to verify the bot token and chat ID.
      */
+    suspend fun sendTextMessage(text: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val url = "${BASE_URL}${botToken}/sendMessage"
+
+            val body = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", chatId)
+                .addFormDataPart("text", text)
+                .build()
+
+            val request = Request.Builder()
+                .url(url)
+                .post(body)
+                .build()
+
+            val response = client.newCall(request).execute()
+            response.isSuccessful
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to send text message", e)
+            false
+        }
+    }
+
     suspend fun sendTestMessage(): Boolean = withContext(Dispatchers.IO) {
         try {
             val url = "${BASE_URL}${botToken}/sendMessage"

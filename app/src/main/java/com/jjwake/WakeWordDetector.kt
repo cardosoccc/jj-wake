@@ -38,7 +38,8 @@ class WakeWordDetector(private val context: Context) {
         // Detection params
         private const val MAX_WAKE_WORD_SEC = 2.0
         private const val SLIDING_WINDOW_SEC = 2.5
-        private const val COOLDOWN_MS = 3000L
+        private const val COOLDOWN_MS = 5000L
+        private const val SPEECH_ENERGY_THRESHOLD = 500.0  // RMS threshold to filter ambient noise
     }
 
     interface Listener {
@@ -176,6 +177,10 @@ class WakeWordDetector(private val context: Context) {
         var ringPos = 0
         val readBuf = ShortArray(HOP_SIZE)
 
+        // Compute average template length for constraining query
+        val avgTemplateFrames = if (templates.isNotEmpty())
+            templates.map { it.size }.average().toInt() else 30
+
         while (isListening) {
             val read = audioRecord?.read(readBuf, 0, readBuf.size) ?: -1
             if (read <= 0) continue
@@ -197,20 +202,53 @@ class WakeWordDetector(private val context: Context) {
 
                 if (trimmed.size < FRAME_SIZE * 2) continue
 
+                // Check if there's actual speech energy (not just ambient noise)
+                val rmsEnergy = computeRms(trimmed)
+                if (rmsEnergy < SPEECH_ENERGY_THRESHOLD) continue
+
                 val features = extractFeatures(trimmed)
                 if (features.size < 3) continue
 
-                // Compare against each template
+                // Constrain query to be similar length to templates
+                // Try multiple windows within the trimmed audio
                 var bestScore = Float.MAX_VALUE
+                val maxQueryFrames = (avgTemplateFrames * 1.5).toInt()
+                val minQueryFrames = (avgTemplateFrames * 0.5).toInt()
+
                 for (template in templates) {
-                    val dist = dtwDistance(template, features)
-                    // Normalize by path length
-                    val normalized = dist / (template.size + features.size)
-                    bestScore = minOf(bestScore, normalized)
+                    // Slide a window roughly the template's length across the features
+                    val queryLen = template.size.coerceIn(minQueryFrames, maxQueryFrames)
+                    if (features.size <= queryLen) {
+                        // Features shorter than template — compare directly
+                        val dist = dtwDistance(template, features)
+                        val normalized = dist / (template.size + features.size)
+                        bestScore = minOf(bestScore, normalized)
+                    } else {
+                        // Try the last N windows (most recent audio is most relevant)
+                        val step = maxOf(1, queryLen / 4)
+                        var offset = maxOf(0, features.size - queryLen)
+                        while (offset + queryLen <= features.size) {
+                            val subQuery = features.sliceArray(offset until offset + queryLen)
+                            val dist = dtwDistance(template, subQuery)
+                            val normalized = dist / (template.size + subQuery.size)
+                            bestScore = minOf(bestScore, normalized)
+                            offset += step
+                            if (offset == 0) break
+                        }
+                        // Also try from the start
+                        if (features.size >= queryLen) {
+                            val subQuery = features.sliceArray(0 until queryLen)
+                            val dist = dtwDistance(template, subQuery)
+                            val normalized = dist / (template.size + subQuery.size)
+                            bestScore = minOf(bestScore, normalized)
+                        }
+                    }
                 }
 
                 // Lower score = better match. Convert to similarity.
                 val similarity = 1.0f / (1.0f + bestScore)
+
+                Log.d(TAG, "Detection check: similarity=$similarity threshold=$threshold bestScore=$bestScore rms=$rmsEnergy")
 
                 if (similarity >= threshold) {
                     Log.d(TAG, "Wake word detected! similarity=$similarity threshold=$threshold")
@@ -219,6 +257,12 @@ class WakeWordDetector(private val context: Context) {
                 }
             }
         }
+    }
+
+    private fun computeRms(audio: ShortArray): Double {
+        var sum = 0.0
+        for (s in audio) sum += s.toDouble() * s
+        return sqrt(sum / audio.size)
     }
 
     private fun linearize(ring: ShortArray, writePos: Int, size: Int): ShortArray {

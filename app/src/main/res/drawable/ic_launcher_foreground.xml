@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Microphone body -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M54,22 C49.58,22 46,25.58 46,30 L46,54 C46,58.42 49.58,62 54,62 C58.42,62 62,58.42 62,54 L62,30 C62,25.58 58.42,22 54,22 Z" />
+
+    <!-- Microphone arc -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="3"
+        android:pathData="M38,50 L38,54 C38,62.84 45.16,70 54,70 C62.84,70 70,62.84 70,54 L70,50" />
+
+    <!-- Stand -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M52.5,70 L52.5,78 L55.5,78 L55.5,70 Z" />
+
+    <!-- Base -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M45,78 L63,78 L63,81 L45,81 Z" />
+
+</vector>
