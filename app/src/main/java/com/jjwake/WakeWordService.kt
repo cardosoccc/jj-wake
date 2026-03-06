@@ -157,8 +157,12 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
                     broadcastState(STATE_SENDING)
                     updateNotification("Sending message...")
 
-                    val sender = TelegramSender(settings.telegramBotToken, settings.telegramChatId)
-                    val success = sender.sendAudioDocument(wavFile)
+                    val client = TelegramUserClient.getInstance(this@WakeWordService)
+                    client.botUsername = settings.telegramBotUsername
+                    val success = client.sendDocument(
+                        wavFile.absolutePath,
+                        "Audio from user"
+                    )
 
                     if (success) {
                         Log.d(TAG, "Message sent successfully")
