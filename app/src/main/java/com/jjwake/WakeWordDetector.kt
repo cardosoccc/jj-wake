@@ -13,7 +13,7 @@ import java.nio.ByteOrder
 import kotlin.math.*
 
 /**
- * Wake word detector using mel-frequency energy features and Dynamic Time Warping.
+ * Wake word detector using mel-frequency energy features + deltas and Dynamic Time Warping.
  *
  * Flow:
  * 1. Training: user records N samples of the wake word, features are extracted and saved.
@@ -32,14 +32,20 @@ class WakeWordDetector(private val context: Context) {
         private const val FRAME_SIZE = 512        // 32ms at 16kHz
         private const val HOP_SIZE = 256          // 16ms hop
         private const val NUM_MEL_BANDS = 20
+        private const val NUM_FEATURES = NUM_MEL_BANDS * 2  // mel + deltas
         private const val MEL_LOW_FREQ = 300.0
         private const val MEL_HIGH_FREQ = 7000.0
 
         // Detection params
-        private const val MAX_WAKE_WORD_SEC = 2.0
         private const val SLIDING_WINDOW_SEC = 2.5
         private const val COOLDOWN_MS = 5000L
-        private const val SPEECH_ENERGY_THRESHOLD = 500.0  // RMS threshold to filter ambient noise
+        private const val SPEECH_ENERGY_THRESHOLD = 500.0
+
+        // DTW constraint: Sakoe-Chiba band as fraction of path length
+        private const val DTW_BAND_FRACTION = 0.15
+
+        // Require this fraction of templates to match
+        private const val TEMPLATE_MATCH_RATIO = 0.6
     }
 
     interface Listener {
@@ -117,10 +123,6 @@ class WakeWordDetector(private val context: Context) {
         listener?.onListeningStopped()
     }
 
-    /**
-     * Records a training sample, extracts features, and saves to disk.
-     * Returns the sample index (0-based).
-     */
     fun recordTrainingSample(durationMs: Long = 1500L): Int {
         val numSamples = (SAMPLE_RATE * durationMs / 1000).toInt()
         val buffer = ShortArray(numSamples)
@@ -144,7 +146,6 @@ class WakeWordDetector(private val context: Context) {
         recorder.stop()
         recorder.release()
 
-        // Trim silence from start and end
         val trimmed = trimSilence(buffer, offset)
         val features = extractFeatures(trimmed)
 
@@ -177,7 +178,6 @@ class WakeWordDetector(private val context: Context) {
         var ringPos = 0
         val readBuf = ShortArray(HOP_SIZE)
 
-        // Compute average template length for constraining query
         val avgTemplateFrames = if (templates.isNotEmpty())
             templates.map { it.size }.average().toInt() else 30
 
@@ -185,73 +185,77 @@ class WakeWordDetector(private val context: Context) {
             val read = audioRecord?.read(readBuf, 0, readBuf.size) ?: -1
             if (read <= 0) continue
 
-            // Write into ring buffer
             for (i in 0 until read) {
                 ringBuffer[ringPos % windowSamples] = readBuf[i]
                 ringPos++
             }
 
-            // Only check every ~250ms to save CPU
+            // Check every ~250ms
             if (ringPos % (SAMPLE_RATE / 4) < HOP_SIZE) {
                 val now = System.currentTimeMillis()
                 if (now - lastDetectionTime < COOLDOWN_MS) continue
 
-                // Linearize ring buffer
                 val linearBuf = linearize(ringBuffer, ringPos, windowSamples)
                 val trimmed = trimSilence(linearBuf, linearBuf.size)
 
                 if (trimmed.size < FRAME_SIZE * 2) continue
 
-                // Check if there's actual speech energy (not just ambient noise)
                 val rmsEnergy = computeRms(trimmed)
                 if (rmsEnergy < SPEECH_ENERGY_THRESHOLD) continue
 
                 val features = extractFeatures(trimmed)
                 if (features.size < 3) continue
 
-                // Constrain query to be similar length to templates
-                // Try multiple windows within the trimmed audio
-                var bestScore = Float.MAX_VALUE
+                // Score against each template, count how many match
+                val scores = FloatArray(templates.size)
                 val maxQueryFrames = (avgTemplateFrames * 1.5).toInt()
                 val minQueryFrames = (avgTemplateFrames * 0.5).toInt()
 
-                for (template in templates) {
-                    // Slide a window roughly the template's length across the features
+                for (t in templates.indices) {
+                    val template = templates[t]
+                    var bestScore = Float.MAX_VALUE
                     val queryLen = template.size.coerceIn(minQueryFrames, maxQueryFrames)
+
                     if (features.size <= queryLen) {
-                        // Features shorter than template — compare directly
                         val dist = dtwDistance(template, features)
                         val normalized = dist / (template.size + features.size)
                         bestScore = minOf(bestScore, normalized)
                     } else {
-                        // Try the last N windows (most recent audio is most relevant)
-                        val step = maxOf(1, queryLen / 4)
-                        var offset = maxOf(0, features.size - queryLen)
-                        while (offset + queryLen <= features.size) {
-                            val subQuery = features.sliceArray(offset until offset + queryLen)
+                        // Slide window across features, focus on recent audio
+                        val step = maxOf(1, queryLen / 3)
+                        var off = maxOf(0, features.size - queryLen)
+                        while (off + queryLen <= features.size) {
+                            val subQuery = features.sliceArray(off until off + queryLen)
                             val dist = dtwDistance(template, subQuery)
                             val normalized = dist / (template.size + subQuery.size)
                             bestScore = minOf(bestScore, normalized)
-                            offset += step
-                            if (offset == 0) break
+                            off += step
+                            if (off == 0) break
                         }
-                        // Also try from the start
-                        if (features.size >= queryLen) {
-                            val subQuery = features.sliceArray(0 until queryLen)
-                            val dist = dtwDistance(template, subQuery)
-                            val normalized = dist / (template.size + subQuery.size)
-                            bestScore = minOf(bestScore, normalized)
-                        }
+                        // Also try from start
+                        val subQuery = features.sliceArray(0 until queryLen)
+                        val dist = dtwDistance(template, subQuery)
+                        val normalized = dist / (template.size + subQuery.size)
+                        bestScore = minOf(bestScore, normalized)
                     }
+                    scores[t] = bestScore
                 }
 
-                // Lower score = better match. Convert to similarity.
-                val similarity = 1.0f / (1.0f + bestScore)
+                // Convert threshold (0-1) to a DTW distance threshold
+                // threshold=0.40 -> 2.7, threshold=0.50 -> 3.4, threshold=0.60 -> 4.1
+                val distThreshold = threshold * 6.8f
 
-                Log.d(TAG, "Detection check: similarity=$similarity threshold=$threshold bestScore=$bestScore rms=$rmsEnergy")
+                val matchCount = scores.count { it < distThreshold }
+                val requiredMatches = maxOf(1, (templates.size * TEMPLATE_MATCH_RATIO).toInt())
+                val medianScore = scores.sorted()[scores.size / 2]
 
-                if (similarity >= threshold) {
-                    Log.d(TAG, "Wake word detected! similarity=$similarity threshold=$threshold")
+                Log.d(TAG, "Detection: median=%.2f distThresh=%.2f matches=%d/%d required=%d scores=%s".format(
+                    medianScore, distThreshold, matchCount, templates.size, requiredMatches,
+                    scores.map { "%.2f".format(it) }
+                ))
+
+                if (matchCount >= requiredMatches) {
+                    Log.d(TAG, "Wake word detected! matches=$matchCount/${ templates.size}")
                     lastDetectionTime = now
                     listener?.onWakeWordDetected()
                 }
@@ -280,13 +284,13 @@ class WakeWordDetector(private val context: Context) {
         val numFrames = (audio.size - FRAME_SIZE) / HOP_SIZE + 1
         if (numFrames <= 0) return emptyArray()
 
-        val frames = Array(numFrames) { FloatArray(NUM_MEL_BANDS) }
+        // Step 1: Extract mel features
+        val melFrames = Array(numFrames) { FloatArray(NUM_MEL_BANDS) }
 
         for (i in 0 until numFrames) {
             val offset = i * HOP_SIZE
             val frame = FloatArray(FRAME_SIZE)
 
-            // Apply Hamming window
             for (j in 0 until FRAME_SIZE) {
                 if (offset + j < audio.size) {
                     val window = 0.54f - 0.46f * cos(2.0f * PI.toFloat() * j / (FRAME_SIZE - 1))
@@ -294,16 +298,42 @@ class WakeWordDetector(private val context: Context) {
                 }
             }
 
-            // Compute power spectrum via FFT
             val spectrum = computePowerSpectrum(frame)
 
-            // Apply mel filterbank
             for (b in 0 until NUM_MEL_BANDS) {
                 var energy = 0f
                 for (k in spectrum.indices) {
                     energy += spectrum[k] * melFilterbank[b][k]
                 }
-                frames[i][b] = ln(maxOf(energy, 1e-10f))
+                melFrames[i][b] = ln(maxOf(energy, 1e-10f))
+            }
+        }
+
+        // Step 2: Cepstral mean normalization (remove channel/environment bias)
+        val mean = FloatArray(NUM_MEL_BANDS)
+        for (i in 0 until numFrames) {
+            for (b in 0 until NUM_MEL_BANDS) {
+                mean[b] += melFrames[i][b]
+            }
+        }
+        for (b in 0 until NUM_MEL_BANDS) mean[b] = mean[b] / numFrames
+        for (i in 0 until numFrames) {
+            for (b in 0 until NUM_MEL_BANDS) {
+                melFrames[i][b] -= mean[b]
+            }
+        }
+
+        // Step 3: Compute delta features (first derivative)
+        val frames = Array(numFrames) { FloatArray(NUM_FEATURES) }
+        for (i in 0 until numFrames) {
+            // Copy mel features
+            melFrames[i].copyInto(frames[i], 0)
+
+            // Compute deltas: delta[i] = (frame[i+1] - frame[i-1]) / 2
+            val prev = if (i > 0) melFrames[i - 1] else melFrames[i]
+            val next = if (i < numFrames - 1) melFrames[i + 1] else melFrames[i]
+            for (b in 0 until NUM_MEL_BANDS) {
+                frames[i][NUM_MEL_BANDS + b] = (next[b] - prev[b]) / 2.0f
             }
         }
 
@@ -311,16 +341,13 @@ class WakeWordDetector(private val context: Context) {
     }
 
     private fun computePowerSpectrum(frame: FloatArray): FloatArray {
-        // Zero-pad to next power of 2
         val n = Integer.highestOneBit(frame.size - 1) shl 1
         val real = FloatArray(n)
         val imag = FloatArray(n)
         frame.copyInto(real)
 
-        // In-place FFT (Cooley-Tukey)
         fft(real, imag)
 
-        // Power spectrum (only first half + 1)
         val specSize = n / 2 + 1
         val power = FloatArray(specSize)
         for (i in 0 until specSize) {
@@ -331,7 +358,6 @@ class WakeWordDetector(private val context: Context) {
 
     private fun fft(real: FloatArray, imag: FloatArray) {
         val n = real.size
-        // Bit reversal
         var j = 0
         for (i in 0 until n) {
             if (i < j) {
@@ -343,7 +369,6 @@ class WakeWordDetector(private val context: Context) {
             j += m
         }
 
-        // FFT butterfly
         var step = 1
         while (step < n) {
             val halfStep = step
@@ -403,24 +428,33 @@ class WakeWordDetector(private val context: Context) {
     private fun hzToMel(hz: Double): Float = (2595.0 * log10(1.0 + hz / 700.0)).toFloat()
     private fun melToHz(mel: Float): Float = (700.0 * (10.0.pow(mel / 2595.0) - 1.0)).toFloat()
 
-    // --- Dynamic Time Warping ---
+    // --- Dynamic Time Warping with Sakoe-Chiba band ---
 
     private fun dtwDistance(template: Array<FloatArray>, query: Array<FloatArray>): Float {
         val n = template.size
         val m = query.size
 
-        // Use two-row optimization to save memory
+        // Sakoe-Chiba band: limit warping to a fraction of the diagonal
+        val band = maxOf(3, (maxOf(n, m) * DTW_BAND_FRACTION).toInt())
+
         var prev = FloatArray(m + 1) { Float.MAX_VALUE }
         var curr = FloatArray(m + 1) { Float.MAX_VALUE }
         prev[0] = 0f
 
         for (i in 1..n) {
             curr[0] = Float.MAX_VALUE
-            for (j in 1..m) {
+            // Only compute within the band
+            val jCenter = (i.toFloat() * m / n).toInt()
+            val jMin = maxOf(1, jCenter - band)
+            val jMax = minOf(m, jCenter + band)
+
+            for (j in jMin..jMax) {
                 val cost = euclideanDist(template[i - 1], query[j - 1])
                 curr[j] = cost + minOf(prev[j], curr[j - 1], prev[j - 1])
             }
             val tmp = prev; prev = curr; curr = tmp
+            // Reset curr for next iteration
+            for (j in 0..m) curr[j] = Float.MAX_VALUE
         }
 
         return prev[m]
@@ -438,13 +472,11 @@ class WakeWordDetector(private val context: Context) {
     // --- Silence trimming ---
 
     private fun trimSilence(audio: ShortArray, length: Int): ShortArray {
-        // Compute RMS energy
         var totalEnergy = 0.0
         for (i in 0 until length) totalEnergy += audio[i].toDouble() * audio[i]
         val rms = sqrt(totalEnergy / length)
         val silenceThreshold = (rms * 0.3).toInt().coerceAtLeast(200)
 
-        // Find start
         var start = 0
         val chunkSize = SAMPLE_RATE / 50 // 20ms chunks
         while (start + chunkSize < length) {
@@ -454,7 +486,6 @@ class WakeWordDetector(private val context: Context) {
             start += chunkSize
         }
 
-        // Find end
         var end = length
         while (end - chunkSize > start) {
             var energy = 0L

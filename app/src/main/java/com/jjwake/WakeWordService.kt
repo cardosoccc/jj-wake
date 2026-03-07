@@ -147,13 +147,13 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
                 val wavFile = recordWavMessage(settings.recordingDurationSec)
 
                 dismissRecordingOverlay()
-                playBeep()
 
                 if (cancelRecording) {
                     Log.d(TAG, "Recording cancelled")
                     wavFile.delete()
                     broadcastState(STATE_LISTENING, "Recording cancelled")
                 } else {
+                    playBeep()
                     broadcastState(STATE_SENDING)
                     updateNotification("Sending message...")
 
@@ -161,7 +161,7 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
                     client.botUsername = settings.telegramBotUsername
                     val success = client.sendDocument(
                         wavFile.absolutePath,
-                        "Audio from user"
+                        ""
                     )
 
                     if (success) {
