@@ -10,7 +10,6 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaPlayer
 import android.media.MediaRecorder
-import android.media.RingtoneManager
 import android.net.Uri
 import android.provider.Settings
 import android.os.IBinder
@@ -357,7 +356,7 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
 
     private fun playBeep() {
         try {
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val uri = Uri.parse("file:///system/media/audio/notifications/SoundTheme/Galaxy/Signal.ogg")
             val mp = MediaPlayer.create(this, uri)
             if (mp == null) {
                 Log.e(TAG, "MediaPlayer.create returned null")
