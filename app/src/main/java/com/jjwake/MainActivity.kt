@@ -44,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnLogout: MaterialButton
     private lateinit var tvTrainingStatus: TextView
     private lateinit var btnRecordSample: MaterialButton
+    private lateinit var btnRecordBackground: MaterialButton
     private lateinit var btnClearTraining: MaterialButton
     private lateinit var seekSensitivity: SeekBar
     private lateinit var tvSensitivity: TextView
@@ -105,6 +106,7 @@ class MainActivity : AppCompatActivity() {
         btnLogout = findViewById(R.id.btnLogout)
         tvTrainingStatus = findViewById(R.id.tvTrainingStatus)
         btnRecordSample = findViewById(R.id.btnRecordSample)
+        btnRecordBackground = findViewById(R.id.btnRecordBackground)
         btnClearTraining = findViewById(R.id.btnClearTraining)
         seekSensitivity = findViewById(R.id.seekSensitivity)
         tvSensitivity = findViewById(R.id.tvSensitivity)
@@ -157,33 +159,50 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Record wake word sample
-        btnRecordSample.setOnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    val count = detector?.getTrainingSampleCount() ?: 0
-                    if (count >= SettingsManager.MAX_TRAINING_SAMPLES) {
-                        Toast.makeText(this, "Max samples reached. Clear to retrain.", Toast.LENGTH_SHORT).show()
-                        return@setOnTouchListener true
-                    }
-                    btnRecordSample.text = "Recording... (release to stop)"
-                    isRecordingSample = true
-                    Thread {
-                        val idx = detector?.recordTrainingSample(1500L) ?: -1
-                        runOnUiThread {
-                            isRecordingSample = false
-                            btnRecordSample.text = "Record Wake Word Sample"
-                            if (idx >= 0) {
-                                settings.trainingSampleCount = idx + 1
-                                updateTrainingUI()
-                                updateToggleButton()
-                                Toast.makeText(this, "Sample ${idx + 1} recorded", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }.start()
-                    true
-                }
-                else -> false
+        btnRecordSample.setOnClickListener {
+            val count = detector?.getTrainingSampleCount() ?: 0
+            if (count >= SettingsManager.MAX_TRAINING_SAMPLES) {
+                Toast.makeText(this, "Max samples reached. Clear to retrain.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
             }
+            if (isRecordingSample) return@setOnClickListener
+            btnRecordSample.text = "Recording..."
+            btnRecordSample.isEnabled = false
+            isRecordingSample = true
+            Thread {
+                val idx = detector?.recordTrainingSample(1500L) ?: -1
+                runOnUiThread {
+                    isRecordingSample = false
+                    btnRecordSample.isEnabled = true
+                    btnRecordSample.text = "Record Wake Word Sample"
+                    if (idx >= 0) {
+                        settings.trainingSampleCount = idx + 1
+                        updateTrainingUI()
+                        updateToggleButton()
+                        Toast.makeText(this, "Sample ${idx + 1} recorded", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.start()
+        }
+
+        // Record background noise
+        btnRecordBackground.setOnClickListener {
+            if (isRecordingSample) return@setOnClickListener
+            btnRecordBackground.text = "Recording..."
+            btnRecordBackground.isEnabled = false
+            isRecordingSample = true
+            Thread {
+                val idx = detector?.recordBackgroundSample(1500L) ?: -1
+                runOnUiThread {
+                    isRecordingSample = false
+                    btnRecordBackground.isEnabled = true
+                    btnRecordBackground.text = "Record Background Noise"
+                    if (idx >= 0) {
+                        updateTrainingUI()
+                        Toast.makeText(this, "Background sample ${idx + 1} recorded", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.start()
         }
 
         // Clear training data
@@ -209,7 +228,14 @@ class MainActivity : AppCompatActivity() {
             }
             override fun onStartTrackingTouch(sb: SeekBar) {}
             override fun onStopTrackingTouch(sb: SeekBar) {
-                settings.detectionThreshold = sb.progress / 100f
+                val value = sb.progress / 100f
+                settings.detectionThreshold = value
+                // Update running service
+                val intent = Intent(this@MainActivity, WakeWordService::class.java).apply {
+                    action = WakeWordService.ACTION_UPDATE_THRESHOLD
+                    putExtra(WakeWordService.EXTRA_THRESHOLD, value)
+                }
+                startService(intent)
             }
         })
 
@@ -364,11 +390,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateTrainingUI() {
         val count = detector?.getTrainingSampleCount() ?: 0
+        val bgCount = detector?.getBackgroundSampleCount() ?: 0
+        val bgText = if (bgCount > 0) " | $bgCount background" else ""
         tvTrainingStatus.text = when {
             count == 0 -> "No samples recorded"
             count < SettingsManager.MIN_TRAINING_SAMPLES ->
-                "$count / ${SettingsManager.MIN_TRAINING_SAMPLES} samples (need ${SettingsManager.MIN_TRAINING_SAMPLES - count} more)"
-            else -> "$count samples recorded (ready)"
+                "$count / ${SettingsManager.MIN_TRAINING_SAMPLES} wake word samples (need ${SettingsManager.MIN_TRAINING_SAMPLES - count} more)$bgText"
+            else -> "$count wake word samples$bgText (ready)"
         }
     }
 

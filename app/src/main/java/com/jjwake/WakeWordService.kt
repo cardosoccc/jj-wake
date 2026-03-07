@@ -50,6 +50,8 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
 
         const val BROADCAST_OVERLAY = "com.jjwake.OVERLAY"
         const val EXTRA_SHOW_OVERLAY = "show_overlay"
+        const val ACTION_UPDATE_THRESHOLD = "com.jjwake.UPDATE_THRESHOLD"
+        const val EXTRA_THRESHOLD = "threshold"
     }
 
     private lateinit var settings: SettingsManager
@@ -85,6 +87,14 @@ class WakeWordService : Service(), WakeWordDetector.Listener {
             }
             ACTION_SEND_NOW -> {
                 sendNow = true
+                return START_STICKY
+            }
+            ACTION_UPDATE_THRESHOLD -> {
+                val newThreshold = intent?.getFloatExtra(EXTRA_THRESHOLD, -1f) ?: -1f
+                if (newThreshold >= 0f) {
+                    detector.threshold = newThreshold
+                    Log.d(TAG, "Threshold updated to $newThreshold")
+                }
                 return START_STICKY
             }
             else -> {
